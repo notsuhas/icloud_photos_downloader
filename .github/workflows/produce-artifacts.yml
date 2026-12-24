@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   skip_check:
+    if: github.repository == 'icloud-photos-downloader/icloud_photos_downloader' || github.event_name == 'workflow_dispatch'
     # continue-on-error: true # Uncomment once integration is finished
     runs-on: ubuntu-24.04
     timeout-minutes: 30

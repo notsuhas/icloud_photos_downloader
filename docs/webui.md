@@ -37,6 +37,13 @@ Use [`--webui-host`](webui-host-parameter) `127.0.0.1` to accept connections fro
 
 In Docker, keep the default `0.0.0.0` (the container's loopback is not reachable from the host, unless you use host networking with `--network host`) and limit access with the port mapping instead, for example `-p 127.0.0.1:8080:8080`.
 
+(webui-defer-auth)=
+## Deferred login
+
+Use `--defer-auth --mfa-provider webui` to pause before signing in when there is no valid session. `icloudpd` sends the configured notification once and waits for **Start login** in the Web UI, so Apple prompts arrive only when you are ready.
+
+If the code expires, click **Request a new code** to start a fresh login without restarting.
+
 (webui-status-api)=
 ## Status API
 

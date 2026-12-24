@@ -51,6 +51,8 @@ def create_app(logger: Logger, _status_exchange: StatusExchange) -> Flask:
             )
         if _status == Status.NEED_MFA:
             return render_template("code.html", error=_error, current_user=_current_user)
+        if _status == Status.LOGIN_REQUIRED:
+            return render_template("login.html", error=_error, current_user=_current_user)
         if _status == Status.NEED_PASSWORD:
             return render_template("password.html", error=_error, current_user=_current_user)
         return render_template("status.html", status=_status)
@@ -103,11 +105,11 @@ def create_app(logger: Logger, _status_exchange: StatusExchange) -> Flask:
     def set_code() -> Response | str:
         _current_user = _status_exchange.get_current_user()
         code = request.form.get("code")
-        if code is not None:
+        if code is not None and len(code) == 6 and code.isascii() and code.isdigit():
             if _status_exchange.set_payload(code):
                 return render_template("code_submitted.html", current_user=_current_user)
         else:
-            logger.error(f"cannot find code in request {request.form}")
+            logger.error("A six-digit code is required")
         return make_response(
             render_template(
                 "auth_error.html",
@@ -116,6 +118,12 @@ def create_app(logger: Logger, _status_exchange: StatusExchange) -> Flask:
             ),
             400,
         )  # incorrect code
+
+    @app.route("/login", methods=["POST"])
+    def request_login() -> Response | str:
+        if _status_exchange.request_login():
+            return render_template("status.html", status=Status.LOGIN_REQUESTED)
+        return make_response("Login is already in progress or is not required.", 409)
 
     @app.route("/password", methods=["POST"])
     def set_password() -> Response | str:

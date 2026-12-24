@@ -65,18 +65,52 @@ def authenticator(
     mfa_provider: MFAProvider,
     status_exchange: StatusExchange,
     username: str,
-    notificator: Callable[[], None],
+    notificator: Callable[[], bool | None],
     response_observer: Callable[[Mapping[str, Any]], None] | None = None,
     cookie_directory: str | None = None,
     client_id: str | None = None,
     adp_web_access: bool = False,
     ignore_indexing_state: bool = False,
     mfa_auto_push: bool = True,
+    defer_auth: bool = False,
 ) -> PyiCloudService:
     """Authenticate with iCloud username and password"""
     logger.debug("Authenticating...")
     valid_password: List[str] = []
     password_sources: List[str] = []
+    login_approved = False
+    handling_mfa = False
+
+    def await_login() -> None:
+        nonlocal login_approved
+        if login_approved or handling_mfa:
+            return
+        status_exchange.require_login(notificator)
+        logger.info("Login required. Waiting for Start login in the Web UI.")
+        retry_notification_at = time.monotonic() + 60
+        while not status_exchange.replace_status(Status.LOGIN_REQUESTED, Status.REQUESTING_MFA):
+            if time.monotonic() >= retry_notification_at:
+                status_exchange.require_login(notificator)
+                retry_notification_at = time.monotonic() + 60
+            time.sleep(1)
+        login_approved = True
+
+    def complete_login(service: PyiCloudService) -> None:
+        nonlocal login_approved, handling_mfa
+        if handling_mfa:
+            return
+        handling_mfa = True
+        try:
+            status_exchange.replace_status(Status.CHECKING_PASSWORD, Status.REQUESTING_MFA)
+            if service.requires_2fa:
+                request_2fa_web(service, logger, status_exchange)
+            elif service.requires_2sa:
+                raise PyiCloudFailedMFAException("Two-step accounts require console authentication")
+            status_exchange.replace_status(Status.REQUESTING_MFA, Status.NO_INPUT_NEEDED)
+            status_exchange.login_completed()
+        finally:
+            login_approved = False
+            handling_mfa = False
 
     def password_provider(username: str, valid_password: List[str]) -> str | None:
         for name, _pair in password_providers.items():
@@ -97,14 +131,16 @@ def authenticator(
             cookie_directory=cookie_directory,
             client_id=client_id,
             ignore_indexing_state=ignore_indexing_state,
+            auth_required=await_login if defer_auth else None,
+            auth_completed=complete_login if defer_auth else None,
         )
     except PyiCloudFailedLoginException as error:
         # which provider gave the password Apple refused, for the hints after the error (#1348)
         error.password_provider = password_sources[-1] if password_sources else None
         raise
 
-    if not icloud:
-        raise NotImplementedError("None of providers gave password")
+    if not icloud.data:
+        raise PyiCloudFailedLoginException("No password was supplied by the configured providers")
 
     if valid_password:
         # save valid password to all providers
@@ -112,7 +148,7 @@ def authenticator(
             _, writer = _pair
             writer(username, valid_password[0])
 
-    if icloud.requires_2fa:
+    if not defer_auth and icloud.requires_2fa:
         logger.info("Two-factor authentication is required (2fa)")
         notificator()
         if mfa_provider == MFAProvider.WEBUI:
@@ -120,7 +156,7 @@ def authenticator(
         else:
             request_2fa(icloud, logger, mfa_auto_push)
 
-    elif icloud.requires_2sa:
+    elif not defer_auth and icloud.requires_2sa:
         logger.info("Two-step authentication is required (2sa)")
         notificator()
         request_2sa(icloud, logger)
@@ -300,23 +336,32 @@ def request_2fa_web(
     icloud: PyiCloudService, logger: logging.Logger, status_exchange: StatusExchange
 ) -> None:
     """Request two-factor authentication through Webui."""
-    # Trigger push notification to trusted devices before prompting for code.
-    # Apple's auth flow (2026+) requires a PUT to /verify/trusteddevice/securitycode
-    # to initiate code delivery. Failure is non-fatal — the user can still enter
-    # a code if it arrives via another path.
-    if not icloud.trigger_push_notification():
-        logger.debug("Failed to trigger 2FA push notification, continuing anyway")
-    else:
-        logger.debug("2FA push notification triggered")
-
-    if not status_exchange.replace_status(Status.NO_INPUT_NEEDED, Status.NEED_MFA):
+    if not (
+        status_exchange.replace_status(Status.NO_INPUT_NEEDED, Status.REQUESTING_MFA)
+        or status_exchange.get_status() == Status.REQUESTING_MFA
+    ):
         raise PyiCloudFailedMFAException(
             f"Expected NO_INPUT_NEEDED, but got {status_exchange.get_status()}"
         )
 
-    # wait for input
+    send_code = True
     while True:
+        if send_code:
+            error = None
+            if not icloud.trigger_push_notification():
+                error = "Could not request a code. Use Request a new code to try again."
+                logger.warning(error)
+            status_exchange.mfa_requested(error)
+            send_code = False
         status = status_exchange.get_status()
+        if status == Status.LOGIN_REQUESTED:
+            status_exchange.replace_status(Status.LOGIN_REQUESTED, Status.REQUESTING_MFA)
+            icloud.authenticate(force_refresh=True)
+            if not icloud.requires_2fa:
+                status_exchange.replace_status(Status.REQUESTING_MFA, Status.NO_INPUT_NEEDED)
+                return
+            send_code = True
+            continue
         if status == Status.NEED_MFA:
             time.sleep(1)
             continue
@@ -332,8 +377,6 @@ def request_2fa_web(
 
             if not icloud.validate_2fa_code(code):
                 if status_exchange.set_error("Failed to verify two-factor authentication code"):
-                    # that will loop forever
-                    # TODO give user an option to restart auth in case they missed code
                     continue
                 else:
                     raise PyiCloudFailedMFAException("Failed to chage status of invalid code")
